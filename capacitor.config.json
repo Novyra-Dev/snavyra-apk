@@ -1,0 +1,7 @@
+{
+  "appId": "com.web2apk.snavyra",
+  "appName": "snavyra",
+  "webDir": "www",
+  "backgroundColor": "#ffffff",
+  "android": { "allowMixedContent": true }
+}

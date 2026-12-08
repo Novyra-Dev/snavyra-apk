@@ -1,0 +1,146 @@
+name: Build Android
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ORIENTATION: "portrait"
+      VERSION_NAME: "1.0.0"
+      RELEASE: "1"
+      AAB: "0"
+      FULLSCREEN: "1"
+      PERMS: ""
+      BG: "#ffffff"
+      THEME: "#0c1416"
+      LETTER: "S"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.npm
+          key: deps-${{ hashFiles('package.json') }}
+          restore-keys: deps-
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Prepare icon and splash
+        run: |
+          mkdir -p resources assets
+          command -v convert >/dev/null || sudo apt-get install -y imagemagick >/dev/null
+          if [ ! -f resources/icon.png ]; then
+            convert -size 1024x1024 xc:"$THEME" -gravity center -fill white \
+              -font DejaVu-Sans-Bold -pointsize 560 -annotate 0 "$LETTER" resources/icon.png \
+            || convert -size 1024x1024 xc:"$THEME" -gravity center -fill white \
+              -pointsize 560 -annotate 0 "$LETTER" resources/icon.png
+          fi
+          convert resources/icon.png -resize 900x900 /tmp/icon_small.png
+          convert -size 2732x2732 xc:"$BG" /tmp/icon_small.png -gravity center -composite assets/splash.png
+          cp assets/splash.png assets/splash-dark.png
+          cp resources/icon.png assets/icon-only.png
+          cp resources/icon.png assets/icon-foreground.png
+          npm install --no-save @capacitor/assets
+          npx capacitor-assets generate --android \
+            --iconBackgroundColor "$BG" --iconBackgroundColorDark "$BG" \
+            --splashBackgroundColor "$BG" --splashBackgroundColorDark "$BG"
+
+      - name: Sync web files
+        run: npx cap sync android
+
+      - name: Customize app (version, orientation, theme, permissions)
+        run: |
+          cd android/app
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/; s/versionName \"1.0\"/versionName \"$VERSION_NAME\"/" build.gradle
+
+          M=src/main/AndroidManifest.xml
+          if [ "$ORIENTATION" != "auto" ]; then
+            sed -i "s|android:name=\".MainActivity\"|android:name=\".MainActivity\" android:screenOrientation=\"$ORIENTATION\"|" $M
+          fi
+          for p in ${PERMS//,/ }; do
+            case $p in
+              camera) L="CAMERA" ;;
+              mic) L="RECORD_AUDIO MODIFY_AUDIO_SETTINGS" ;;
+              location) L="ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION" ;;
+              vibrate) L="VIBRATE" ;;
+              notifications) L="POST_NOTIFICATIONS" ;;
+              storage) L="READ_EXTERNAL_STORAGE" ;;
+              *) continue ;;
+            esac
+            for x in $L; do
+              sed -i "s|</manifest>|    <uses-permission android:name=\"android.permission.$x\" />\n</manifest>|" $M
+            done
+          done
+
+          S=src/main/res/values/styles.xml
+          EXTRA="<item name=\"android:statusBarColor\">$THEME</item><item name=\"android:navigationBarColor\">$THEME</item>"
+          if [ "$FULLSCREEN" = "1" ]; then
+            EXTRA="$EXTRA<item name=\"android:windowFullscreen\">true</item>"
+          fi
+          sed -i "s|<style name=\"AppTheme.NoActionBar\" parent=\"Theme.AppCompat.DayNight.NoActionBar\">|&$EXTRA|" $S
+
+      - name: Build
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ "$RELEASE" = "1" ]; then ./gradlew assembleRelease; else ./gradlew assembleDebug; fi
+          if [ "$AAB" = "1" ]; then ./gradlew bundleRelease; fi
+
+      - name: Sign release
+        if: env.RELEASE == '1'
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: |
+          echo "$KS_B64" | base64 -d > release.jks
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          D=android/app/build/outputs/apk/release
+          "$BT/zipalign" -p 4 "$D/app-release-unsigned.apk" "$D/aligned.apk"
+          "$BT/apksigner" sign --ks release.jks \
+            --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --ks-key-alias key0 --out "$D/app-release.apk" "$D/aligned.apk"
+          if [ "$AAB" = "1" ]; then
+            jarsigner -keystore release.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              android/app/build/outputs/bundle/release/app-release.aab key0
+          fi
+
+      - name: Collect outputs
+        run: |
+          mkdir out
+          if [ "$RELEASE" = "1" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk out/app.apk
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk out/app.apk
+          fi
+          if [ "$AAB" = "1" ]; then
+            cp android/app/build/outputs/bundle/release/app-release.aab out/app.aab
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out
+          retention-days: 14
