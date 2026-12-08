@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 30
     env:
       ORIENTATION: "portrait"
-      VERSION_NAME: "1.0.0"
+      VERSION_NAME: "1.0.1"
       RELEASE: "1"
       AAB: "0"
       FULLSCREEN: "1"
